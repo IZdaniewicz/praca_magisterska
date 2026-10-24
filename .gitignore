@@ -1,0 +1,14 @@
+*.zst
+*.csv
+*.parquet
+*.npz
+*.part
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+data/
+build/
+dist/
+*.egg-info/
