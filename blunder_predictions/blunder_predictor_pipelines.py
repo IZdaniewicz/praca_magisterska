@@ -1,0 +1,474 @@
+
+import json
+from pathlib import Path
+
+import torch
+from torch import Tensor, nn
+
+from blunder_predictor import (
+    CustomBlunderPredictor, CustomBlunderPredictorWithEmbeddings,
+    PersonalizedBlunderPredictor,
+)
+from blunder_predictor_inputs import BlunderPredictorInput
+from positions_sampler import load_samples, read_manifest
+from stockfish_helper import get_shared_engine
+
+def shared_print(txt:str, targets: list):
+    print(txt, flush=True)
+    for target in targets:
+        print(txt,file=target, flush=True)
+    
+logger = None
+
+
+def configure_logger(experiment_date: str) -> None:
+    global logger
+    if logger is not None:
+        logger.close()
+    logger = open(
+        Path(__file__).resolve().parent / f"{experiment_date}-experiments-logger.txt",
+        mode="a", encoding="utf-8",
+    )
+
+
+def log(txt: str) -> None:
+    shared_print(txt, [logger] if logger is not None else [])
+
+
+def save_checkpoint(path: Path, model: nn.Module) -> None:
+    state = {name: value.detach().cpu() for name, value in model.state_dict().items()}
+    temporary_path = path.with_suffix(".pt.part")
+    try:
+        torch.save(state, temporary_path)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def write_json(path: Path, value: dict) -> None:
+    temporary_path = path.with_suffix(path.suffix + ".part")
+    temporary_path.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary_path.replace(path)
+
+
+
+def prepare_splits(data_dir: str | Path, cfg) -> dict[str, BlunderPredictorInput]:
+    prepared = {}
+    for split in ("train", "validation", "test"):
+        log(f"PRZYGOTOWANIE PRÓBEK {split.upper()}...")
+        prepared[split] = BlunderPredictorInput.from_samples(
+            cfg, load_samples(data_dir, split=split), split.upper()
+        )
+    engine = get_shared_engine()
+    engine.save_cache()
+    log(f">> Cache Stockfisha: {engine.prepared_inputs} wejść, {engine.new_evaluations} nowych ewaluacji")
+    return prepared
+
+
+def train_custom_predictor(
+    predictor: CustomBlunderPredictor,
+    data_dir: str | Path,
+    result_dir: str | Path,
+    epochs: int = 100,
+    prepared_inputs: dict[str, BlunderPredictorInput] | None = None,
+    patience: int = 5,
+    device: str = "cuda",
+    batch_size: int = 1024,
+    weight_decay: float = 1e-3,
+    thresholds: tuple[float, ...] | None = None,
+) -> dict:
+    result_dir = Path(result_dir)
+    result_dir.mkdir(parents=True, exist_ok=True)
+    
+    checkpoint_path = result_dir / "probe.pt"
+    model = predictor.to(device)
+    if prepared_inputs is None:
+        prepared_inputs = prepare_splits(data_dir, model.backbone.maia.cfg)
+    if isinstance(model, CustomBlunderPredictorWithEmbeddings):
+        prepared_inputs = {
+            split: values.with_player_indices(model.player_to_idx)
+            for split, values in prepared_inputs.items()
+        }
+    optimizer = torch.optim.AdamW(
+        model.trainable_parameters(), lr=predictor.learning_rate, weight_decay=weight_decay
+    )
+    best_loss, best_epoch, best_validation = float("inf"), 0, None
+    stale_epochs = 0
+    history = []
+    for epoch in range(1, epochs + 1):
+        train = model.train_one_epoch(
+            optimizer, prepared_inputs["train"], epoch=epoch,
+            batch_size=batch_size, device=device,
+        )
+        validation = model.evaluate_predictor(
+            prepared_inputs["validation"], batch_size=batch_size, device=device
+        )
+        history.append({"epoch": epoch, "train": train, "validation": validation})
+        log(f"WALIDACJA {epoch}: {validation}")
+        if validation["loss"] < best_loss - 1e-4:
+            best_loss, best_epoch, best_validation = validation["loss"], epoch, validation
+            stale_epochs = 0
+            save_checkpoint(checkpoint_path, model)
+        else:
+            stale_epochs += 1
+            if stale_epochs >= patience:
+                break
+
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(checkpoint)
+    if thresholds is not None:
+        validation_by_threshold = model.evaluate_predictor_thresholds(
+            prepared_inputs["validation"], thresholds, batch_size=batch_size, device=device
+        )
+        chosen_threshold = max(
+            thresholds, key=lambda threshold: validation_by_threshold[threshold]["f1"]
+        )
+        model.threshold = chosen_threshold
+        best_validation = validation_by_threshold[chosen_threshold]
+        log(f"WYBRANY PRÓG {chosen_threshold}: F1 walidacji {best_validation['f1']:.4f}")
+    test = model.evaluate_predictor(
+        prepared_inputs["test"], batch_size=batch_size, device=device
+    )
+    predictor_type = (
+        "personalized" if isinstance(model, PersonalizedBlunderPredictor)
+        else "with_embeddings" if isinstance(model, CustomBlunderPredictorWithEmbeddings)
+        else "simple"
+    )
+    result = {
+        "predictor": predictor_type,
+        "best_epoch": best_epoch,
+        "epochs_run": len(history),
+        "threshold": model.threshold,
+        "validation": best_validation,
+        "test": test,
+        "history": history,
+    }
+    if thresholds is not None:
+        result["validation_by_threshold"] = {
+            str(threshold): validation_by_threshold[threshold] for threshold in thresholds
+        }
+    if isinstance(model, CustomBlunderPredictorWithEmbeddings):
+        result["player_to_idx"] = model.player_to_idx
+        result["embedding_dim"] = model.player_embedding.embedding_dim
+    if isinstance(model, PersonalizedBlunderPredictor):
+        result["variant"] = model.variant
+        result["requested_embedding_dim"] = model.requested_embedding_dim
+    write_json(result_dir / "metrics.json", result)
+    return result
+
+
+from maia3.uci import load_model, parse_args
+from maia3.model_registry import resolve_checkpoint_path
+
+from itertools import product
+import os 
+
+def get_model(model_name: str, device: str):
+    """Load the frozen MAIA3 backbone."""
+    cfg = parse_args(["--model", model_name, "--device", device])
+    cfg.checkpoint_path = resolve_checkpoint_path(cfg.model_spec)
+    return load_model(cfg).eval()
+
+
+def main_10112026() -> None:
+    configure_logger("10112026")
+    device = "cuda"
+    maia = get_model("maia3-23m", device)
+    log("WCZYTANO MODEL MAIA3")
+
+    base_dir = Path(__file__).resolve().parent
+    samples_path = base_dir / "position_samples" / "868064a9-7926-452a-b6d5-beaff1ff0088"
+    if not samples_path.exists():
+        raise ValueError(f"Brak katalogu próbek: {samples_path}")
+
+    inputs = prepare_splits(samples_path, maia.cfg)
+    players = read_manifest(samples_path)["players"]
+    
+    predictors = (
+        ("simple", CustomBlunderPredictor(maia)),
+        ("embedding1", CustomBlunderPredictorWithEmbeddings(maia, players, 1)),
+        ("embedding32", CustomBlunderPredictorWithEmbeddings(maia, players, 32)),
+        ("embedding64", CustomBlunderPredictorWithEmbeddings(maia, players, 64)),
+        ("embedding1024", CustomBlunderPredictorWithEmbeddings(maia, players, 1024)),
+    )
+    
+    for name, predictor in predictors:
+        log(f"TRENING {name.upper()}")
+        result = train_custom_predictor(
+            predictor,
+            samples_path,
+            base_dir / f"dt-14112026-{name}_predictor_results",
+            prepared_inputs=inputs, epochs=100,
+        )
+        log(f"WYNIKI NA TEST {name.upper()}: {result['test']}")
+
+
+import time
+
+def main_14112026() -> None:
+    configure_logger("14112026")
+    device = "cuda"
+    maia = get_model("maia3-23m", device)
+    log("WCZYTANO MODEL MAIA3")
+
+    base_dir = Path(__file__).resolve().parent
+    samples_path = base_dir / "position_samples" / "enriched-10112026"
+    if not samples_path.exists():
+        raise ValueError(f"Brak katalogu próbek: {samples_path}")
+
+    inputs = prepare_splits(samples_path, maia.cfg)
+    players = read_manifest(samples_path)["players"]
+    
+    thresholds = (
+        0.10,
+        0.25,
+        0.5,
+        0.70
+    )
+    pos_weights = (
+        torch.tensor([0.85 / 0.15], device=device),
+        torch.tensor([1], device=device),
+        torch.tensor([2], device=device),
+    )
+    
+    linear_hidden_dims = (
+        256,
+        128,
+    )
+    
+    learning_rates = (
+        1e-3,
+        1e-4,
+        1e-2,
+        3e-4
+    )
+    
+    weight_decays = (
+        1e-4,
+        1e-3,
+        1e-2
+    )
+    dropouts = (
+        None,
+        0.2,
+        0.4,
+        0.5
+    )
+    
+    cross = product(pos_weights, linear_hidden_dims, learning_rates, weight_decays, dropouts)
+    for pos_weight, linear_hidden_dim, learning_rate, weight_decay, dropout in cross:
+        
+        d = f"{dropout}" if dropout is not None else "None"
+        experiment_id = f"pw-{pos_weight.item():.4g}_lhd-{linear_hidden_dim}_lr-{learning_rate}_wd-{weight_decay}_dropout-{d}".upper()
+        
+        predictors = (
+                ("simple", CustomBlunderPredictor(maia,pos_weight=pos_weight,linear_hidden_dim=linear_hidden_dim,learning_rate=learning_rate, dropout=dropout)),
+                ("embedding512", CustomBlunderPredictorWithEmbeddings(maia, players, 512,pos_weight=pos_weight,linear_hidden_dim=linear_hidden_dim,learning_rate=learning_rate,dropout=dropout)),
+                ("embedding1024", CustomBlunderPredictorWithEmbeddings(maia, players, 1024,pos_weight=pos_weight,linear_hidden_dim=linear_hidden_dim,learning_rate=learning_rate,dropout=dropout)),
+                ("embedding64", CustomBlunderPredictorWithEmbeddings(maia, players, 64,pos_weight=pos_weight,linear_hidden_dim=linear_hidden_dim,learning_rate=learning_rate,dropout=dropout)),
+                ("embedding256", CustomBlunderPredictorWithEmbeddings(maia, players, 256,pos_weight=pos_weight,linear_hidden_dim=linear_hidden_dim,learning_rate=learning_rate,dropout=dropout)),
+            )
+        
+        
+        
+        for name, predictor in predictors:
+            try:
+                predictor_experiment = f"{name.upper()}_{experiment_id}"
+                results_path = Path(base_dir / f"dt-14112026_{predictor_experiment}_predictor_results")
+                if(os.path.exists(results_path)):
+                    print("SKIP")
+                    continue
+                    
+                log(f"TRENING {predictor_experiment}")
+
+                result = train_custom_predictor(
+                            predictor,
+                            samples_path,
+                            base_dir / f"dt-14112026_{predictor_experiment}_predictor_results",
+                            weight_decay=weight_decay,
+                            prepared_inputs=inputs, epochs=100, thresholds=thresholds,
+                        )
+                log(f"WYNIKI NA TEST {name.upper()}: {result['test']}")
+                results_probe = results_path / "probe.pt"
+                os.remove(results_probe)
+            except Exception:
+                continue
+    
+
+def main_15112026() -> None:
+    configure_logger("15112026")
+    device = "cuda"
+    maia = get_model("maia3-23m", device)
+    log("WCZYTANO MODEL MAIA3")
+
+    base_dir = Path(__file__).resolve().parent
+    samples_path = base_dir / "position_samples" / "enriched-10112026"
+    if not samples_path.exists():
+        raise ValueError(f"Brak katalogu próbek: {samples_path}")
+
+    inputs = prepare_splits(samples_path, maia.cfg)
+    players = read_manifest(samples_path)["players"]
+    
+    thresholds = (
+        0.10,
+        0.25,
+        0.30,
+        0.40,
+        0.5,
+    )
+    pos_weights = [
+        torch.tensor([0.85 / 0.15], device=device),
+    ]
+    
+    linear_hidden_dims = (
+        256,
+        128,
+    )
+    
+    learning_rates = (
+        1e-3,
+        # 1e-4,
+        1e-2,
+        # 3e-4
+    )
+    
+    weight_decays = (
+        1e-4,
+        1e-3,
+        # 1e-2
+    )
+    dropouts = (
+        None,
+        # 0.2,
+        0.4
+        # 0.5
+    )
+    
+    pooling_methods = (
+        "attention",
+        "meanmax"
+    )
+    
+    cross = product(pos_weights, linear_hidden_dims, learning_rates, weight_decays, dropouts,pooling_methods)
+    for pos_weight, linear_hidden_dim, learning_rate, weight_decay, dropout,pooling_method in cross:
+        
+        d = f"{dropout}" if dropout is not None else "None"
+        experiment_id = f"pw-{pos_weight.item():.4g}_lhd-{linear_hidden_dim}_lr-{learning_rate}_wd-{weight_decay}_dropout-{d}_pm-{pooling_method}".upper()
+        
+        predictor_kwargs = dict(
+            pos_weight=pos_weight,
+            linear_hidden_dim=linear_hidden_dim,
+            learning_rate=learning_rate,
+            dropout=dropout,
+            pooling_method=pooling_method,
+        )
+        predictors = [
+            ("simple", CustomBlunderPredictor(maia, **predictor_kwargs)),
+            ("embedding32", CustomBlunderPredictorWithEmbeddings(maia, players, 32, **predictor_kwargs)),
+            ("embedding64", CustomBlunderPredictorWithEmbeddings(maia, players, 64, **predictor_kwargs)),
+        ]
+        predictors.extend(
+            (
+                f"personalized_{variant}{embedding_dim}",
+                PersonalizedBlunderPredictor(
+                    maia, players, variant=variant, embedding_dim=embedding_dim,
+                    **predictor_kwargs,
+                ),
+            )
+            for variant, embedding_dim in product(
+                ("bias", "interaction", "both"), (8, 32, 64)
+            )
+        )
+        
+        
+        
+        for name, predictor in predictors:
+            predictor_experiment = f"{name.upper()}_{experiment_id}"
+            results_path = base_dir / f"dt-15112026_{predictor_experiment}_predictor_results"
+            if (results_path / "metrics.json").exists():
+                log(f"SKIP {predictor_experiment}: wyniki już istnieją")
+                continue
+            log(f"TRENING {predictor_experiment}")
+            result = train_custom_predictor(
+                predictor,
+                samples_path,
+                results_path,
+                weight_decay=weight_decay,
+                prepared_inputs=inputs, epochs=100, thresholds=thresholds,
+            )
+            log(f"WYNIKI NA TEST {name.upper()}: {result['test']}")
+            (results_path / "probe.pt").unlink(missing_ok=True)
+    
+
+
+def main_09112026() -> None:
+    main_10112026()
+
+def test():
+    configure_logger("test")
+    device = "cuda"
+    maia = get_model("maia3-79m", device)
+    log("WCZYTANO MODEL MAIA3")
+
+    base_dir = Path(__file__).resolve().parent
+    samples_path = base_dir / "position_samples" / "enriched-10112026"
+    if not samples_path.exists():
+        raise ValueError(f"Brak katalogu próbek: {samples_path}")
+
+    inputs = prepare_splits(samples_path, maia.cfg)
+    players = read_manifest(samples_path)["players"]
+    
+    thresholds = (
+        0.10,
+        0.25,
+        0.30,
+        0.40,
+        0.5,
+    )
+    
+    pos_weight = torch.tensor([0.85 / 0.15], device=device) 
+    linear_hidden_dim = 256
+    
+    learning_rate = 1e-3
+    
+    weight_decay =  1e-4
+
+    dropout = None
+    
+    pooling_method = "attention"
+    
+        
+    d = f"{dropout}" if dropout is not None else "None"
+    experiment_id = f"pw-{pos_weight.item():.4g}_lhd-{linear_hidden_dim}_lr-{learning_rate}_wd-{weight_decay}_dropout-{d}_pm-{pooling_method}".upper()
+        
+    predictor_kwargs = dict(
+            pos_weight=pos_weight,
+            linear_hidden_dim=linear_hidden_dim,
+            learning_rate=learning_rate,
+            dropout=dropout,
+            pooling_method=pooling_method,
+        )
+    predictor = PersonalizedBlunderPredictor(maia,players, variant="both",  embedding_dim=64, **predictor_kwargs)
+        
+    predictor_experiment = f"maia3-79M_PERSONALIZED_BOTH64_{experiment_id}"
+    results_path = base_dir / f"dt-15112026_{predictor_experiment}_predictor_results"
+    log(f"TRENING {predictor_experiment}")
+    result = train_custom_predictor(
+                    predictor,
+                    samples_path,
+                    results_path,
+                    weight_decay=weight_decay,
+                    prepared_inputs=inputs, epochs=100, thresholds=thresholds,
+                )
+    log(f"WYNIKI NA TEST: {result['test']}")
+    (results_path / "probe.pt").unlink(missing_ok=True)
+    
+
+
+def main() -> None:
+    # main_15112026()
+    test()
+
+
+if __name__ == "__main__":
+    main()
