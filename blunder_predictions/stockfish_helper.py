@@ -11,13 +11,13 @@ class StockfishEvaluatorEngine():
     def __init__(
         self,
         depth: int = 12,
-        engine_path: str = STOCKFISH_PATH,
+        engine_path: str | Path = STOCKFISH_PATH,
         threads: int = 4,
         cpl_blunder_threshold: int = 100,
         cache_path: str | Path | None = None,
         ):
         self.sf =  Stockfish(
-            path=engine_path,
+            path=str(engine_path),
             depth=depth,
             parameters={
                 "Threads": threads,

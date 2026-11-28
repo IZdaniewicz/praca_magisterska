@@ -37,16 +37,21 @@ def _is_url(source: str | Path) -> bool:
 
 @contextmanager
 def open_text(
-    source: str | Path,
+    source: str | Path | io.TextIOBase,
     *,
     encoding: str = "utf-8",
     timeout: float = 60.0,
 ) -> Iterator[io.TextIOBase]:
-    """Otwórz lokalny plik lub URL, automatycznie rozpakowując ``.zst``.
+    """Otwórz lokalny plik, URL lub istniejący strumień tekstowy.
 
     URL jest czytany bezpośrednio, więc przerwanie iteracji pozwala pobrać tylko
-    początkową część dużego zbioru bez zapisywania go na dysku.
+    początkową część dużego zbioru bez zapisywania go na dysku. Przekazany
+    strumień pozostaje otwarty po zakończeniu odczytu.
     """
+
+    if isinstance(source, io.TextIOBase):
+        yield source
+        return
 
     name = urlparse(str(source)).path if _is_url(source) else str(source)
     with ExitStack() as stack:

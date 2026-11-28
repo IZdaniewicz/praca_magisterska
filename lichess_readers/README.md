@@ -11,6 +11,9 @@ Pakiet nie ma CLI ani własnej konfiguracji. Zakłada, że `python-chess` oraz
 `zstandard` są już zainstalowane. Nie importuje niczego z `lichess_data`, więc
 można skopiować sam katalog `lichess_readers` do innego projektu.
 
+`iter_games` przyjmuje także otwarty strumień tekstowy (np. `io.StringIO`),
+którego nie zamyka po odczycie.
+
 ## Szybki start
 
 ```python
@@ -177,7 +180,7 @@ pomija ją domyślnie; można użyć `include_terminal=True`.
 ```text
 lichess_readers/
   __init__.py   publiczne importy
-  io.py         adresy, pobieranie i strumienie Zstandard
+  lichess_io.py adresy, pobieranie i strumienie Zstandard
   models.py     modele danych
   readers.py    czytniki JSONL, CSV i PGN
   README.md     ten przewodnik

@@ -19,13 +19,8 @@ from dataclasses import asdict, dataclass
 from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Literal, Mapping
-import sys
-
-PROJECT_DIR = Path(__file__).resolve().parents[1]
-if str(PROJECT_DIR) not in sys.path:
-    sys.path.insert(0, str(PROJECT_DIR))
-from lichess_readers import Game, Position, iter_games, iter_positions, open_text
-from paths_config.paths import LICHESS_GAMES_2026_10_PATH
+from lichess_readers import Game, Position, iter_games, open_text
+from paths_config import LICHESS_GAMES_2026_10_PATH
 
 
 Split = Literal["train", "validation", "test"]
@@ -342,7 +337,9 @@ def _collect_samples(
         }
         timestamp = _played_at(game.headers)
         captured = False
-        for position in iter_positions(game, "game"):
+        for position in game.positions:
+            if position.move_uci is None:
+                continue
             player = active.get(_position_color(position))
             if player is None or remaining[player.player_id][split] == 0:
                 continue

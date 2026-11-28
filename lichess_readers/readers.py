@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 from collections.abc import Iterator
 from itertools import islice
@@ -18,7 +19,7 @@ from .models import EngineAnalysis, Game, Position, PrincipalVariation, Puzzle, 
 
 
 T = TypeVar("T")
-Source = str | Path
+Source = str | Path | io.TextIOBase
 
 
 def _limited(items: Iterator[T], limit: int | None) -> Iterator[T]:
@@ -217,7 +218,7 @@ def iter_games(
     limit: int | None = None,
     strict: bool = True,
 ) -> Iterator[Game]:
-    """Zwracaj partie z pliku PGN albo PGN.ZST jako modele ``Game``."""
+    """Zwracaj partie z pliku PGN, PGN.ZST lub strumienia tekstowego."""
 
     def generate() -> Iterator[Game]:
         with open_text(source) as stream:

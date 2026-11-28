@@ -5,13 +5,13 @@ from pathlib import Path
 import torch
 from torch import Tensor, nn
 
-from blunder_predictor import (
+from blunder_predictions.blunder_predictor import (
     CustomBlunderPredictor, CustomBlunderPredictorWithEmbeddings,
     PersonalizedBlunderPredictor,
 )
-from blunder_predictor_inputs import BlunderPredictorInput
-from positions_sampler import load_samples, read_manifest
-from stockfish_helper import get_shared_engine
+from blunder_predictions.blunder_predictor_inputs import BlunderPredictorInput
+from blunder_predictions.positions_sampler import load_samples, read_manifest
+from blunder_predictions.stockfish_helper import get_shared_engine
 
 def shared_print(txt:str, targets: list):
     print(txt, flush=True)
@@ -72,7 +72,7 @@ def train_custom_predictor(
     epochs: int = 100,
     prepared_inputs: dict[str, BlunderPredictorInput] | None = None,
     patience: int = 5,
-    device: str = "cuda",
+    device: str = "cuda" if torch.cuda.is_available() else "cpu",
     batch_size: int = 1024,
     weight_decay: float = 1e-3,
     thresholds: tuple[float, ...] | None = None,
@@ -172,7 +172,7 @@ def get_model(model_name: str, device: str):
 
 def main_10112026() -> None:
     configure_logger("10112026")
-    device = "cuda"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     maia = get_model("maia3-23m", device)
     log("WCZYTANO MODEL MAIA3")
 
@@ -207,7 +207,7 @@ import time
 
 def main_14112026() -> None:
     configure_logger("14112026")
-    device = "cuda"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     maia = get_model("maia3-23m", device)
     log("WCZYTANO MODEL MAIA3")
 
@@ -297,7 +297,7 @@ def main_14112026() -> None:
 
 def main_15112026() -> None:
     configure_logger("15112026")
-    device = "cuda"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     maia = get_model("maia3-23m", device)
     log("WCZYTANO MODEL MAIA3")
 
@@ -406,7 +406,7 @@ def main_09112026() -> None:
 
 def test():
     configure_logger("test")
-    device = "cuda"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     maia = get_model("maia3-79m", device)
     log("WCZYTANO MODEL MAIA3")
 

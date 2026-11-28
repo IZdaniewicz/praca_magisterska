@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "maia3-xai"
+version = "0.1.0"
+description = "MAIA3 chess analysis experiments and Lichess readers"
+requires-python = ">=3.12"
+dependencies = [
+    "maia3 @ git+https://github.com/CSSLab/maia3.git@1e13597c42d4858b7cfd7cfdae01e297263364b2",
+    "python-chess>=1.999,<2",
+    "zstandard>=0.22,<1",
+    "stockfish>=3,<6",
+    "matplotlib>=3.8,<4",
+    "numpy>=1.26,<3",
+]
+
+[tool.setuptools]
+packages = ["blunder_predictions", "lichess_readers", "linear_probes", "paths_config"]

@@ -6,9 +6,9 @@ import time
 from torch import Tensor, nn
 import torch.nn.functional as F
 
-from blunder_predictor_inputs import BlunderPredictorInput
-from maia_features_extractor import MaiaFeatureExtractor
-from metrics import MetricAccumulator
+from .blunder_predictor_inputs import BlunderPredictorInput
+from .maia_features_extractor import MaiaFeatureExtractor
+from .metrics import MetricAccumulator
 
 class AttentionPooling(nn.Module):
     def __init__(self, dim: int):
@@ -159,7 +159,8 @@ class CustomBlunderPredictor(nn.Module):
 
     def train_one_epoch(
         self, optimizer, blunder_samples: BlunderPredictorInput,
-        epoch: int, batch_size: int = 256, device: str = "cuda",
+        epoch: int, batch_size: int = 256,
+        device: str = "cuda" if torch.cuda.is_available() else "cpu",
     ) -> dict:
         
         self.train()
@@ -178,7 +179,8 @@ class CustomBlunderPredictor(nn.Module):
 
     def evaluate_predictor(
         self, blunder_samples: BlunderPredictorInput,
-        batch_size: int = 256, device: str = "cuda",
+        batch_size: int = 256,
+        device: str = "cuda" if torch.cuda.is_available() else "cpu",
     ) -> dict:
         return self.evaluate_predictor_thresholds(
             blunder_samples, (self.threshold,), batch_size=batch_size, device=device
@@ -186,7 +188,8 @@ class CustomBlunderPredictor(nn.Module):
 
     def evaluate_predictor_thresholds(
         self, blunder_samples: BlunderPredictorInput, thresholds: tuple[float, ...],
-        batch_size: int = 256, device: str = "cuda",
+        batch_size: int = 256,
+        device: str = "cuda" if torch.cuda.is_available() else "cpu",
     ) -> dict[float, dict]:
         if not thresholds or any(not 0 <= threshold <= 1 for threshold in thresholds):
             raise ValueError("Progi muszą być prawdopodobieństwami z zakresu [0, 1]")

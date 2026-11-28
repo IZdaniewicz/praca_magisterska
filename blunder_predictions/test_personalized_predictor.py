@@ -10,9 +10,9 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from blunder_predictor import PersonalizedBlunderPredictor
-from blunder_predictor_inputs import BlunderPredictorInput
-from blunder_predictor_pipelines import train_custom_predictor
+from blunder_predictions.blunder_predictor import PersonalizedBlunderPredictor
+from blunder_predictions.blunder_predictor_inputs import BlunderPredictorInput
+from blunder_predictions.blunder_predictor_pipelines import train_custom_predictor
 
 
 class DummyMaia(nn.Module):

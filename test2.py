@@ -1,7 +1,9 @@
 """Sprawdza, ile puzzli Lichess MAIA3 rozwiązuje przy różnych Elo."""
 
+import argparse
 from collections import deque
 from itertools import batched
+from pathlib import Path
 from typing import NamedTuple
 
 import chess
@@ -39,9 +41,9 @@ def get_model(model_name: str, device: str):
     return load_model(cfg).eval()
 
 
-def iter_puzzle_samples(model):
+def iter_puzzle_samples(model, source: Path, limit: int):
     """Zwraca kolejno pozycję, linię rozwiązania, historię i token MAIA3."""
-    for puzzle in iter_puzzles(LICHESS_PUZZLE_CSV_PATH, limit=PUZZLE_LIMIT):
+    for puzzle in iter_puzzles(source, limit=limit):
         board = chess.Board(puzzle.fen)
         history = deque(maxlen=model.cfg.history)
         history.append(tokenize_board(chess.Board(puzzle.source_fen)))
@@ -109,19 +111,33 @@ def count_solved_puzzles(model, batch: tuple[PuzzleSample, ...], elo: int) -> in
     return solved
 
 
-def main():
-    model = get_model("maia3-79m", DEVICE)
-    elo_results = {elo: {"solved": 0, "unsolved": 0} for elo in ELOS}
+def main(argv: list[str] | None = None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=LICHESS_PUZZLE_CSV_PATH)
+    parser.add_argument("--limit", type=int, default=PUZZLE_LIMIT)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--model", default="maia3-79m")
+    parser.add_argument("--elos", type=int, nargs="+", default=ELOS)
+    args = parser.parse_args(argv)
+    if args.limit < 0 or args.batch_size <= 0:
+        parser.error("--limit musi być nieujemny, a --batch-size dodatni")
+    if not args.source.is_file():
+        parser.error(f"Brak pliku puzzli: {args.source}")
 
-    for batch_num, batch in enumerate(batched(iter_puzzle_samples(model), BATCH_SIZE)):
-        for elo in ELOS:
+    model = get_model(args.model, DEVICE)
+    elo_results = {elo: {"solved": 0, "unsolved": 0} for elo in args.elos}
+
+    for batch_num, batch in enumerate(
+        batched(iter_puzzle_samples(model, args.source, args.limit), args.batch_size)
+    ):
+        for elo in args.elos:
             solved = count_solved_puzzles(model, batch, elo)
             elo_results[elo]["solved"] += solved
             elo_results[elo]["unsolved"] += len(batch) - solved
         print(f">> BATCH_NUM {batch_num}: {elo_results}", flush=True)
 
     print(">> WYNIKI:")
-    for elo in ELOS:
+    for elo in args.elos:
         solved = elo_results[elo]["solved"]
         total = solved + elo_results[elo]["unsolved"]
         percentage = solved / total if total else 0.0

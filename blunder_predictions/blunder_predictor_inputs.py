@@ -7,8 +7,8 @@ import chess
 import torch
 from torch import Tensor
 
-from positions_sampler import MoveSample
-from stockfish_helper import get_shared_engine
+from .positions_sampler import MoveSample
+from .stockfish_helper import get_shared_engine
 from maia3.dataset import get_historical_tokens, tokenize_board
 
 
