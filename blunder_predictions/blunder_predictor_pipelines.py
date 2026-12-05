@@ -7,7 +7,7 @@ from torch import Tensor, nn
 
 from blunder_predictions.blunder_predictor import (
     CustomBlunderPredictor, CustomBlunderPredictorWithEmbeddings,
-    PersonalizedBlunderPredictor,
+    PersonalizedBlunderPredictor, RokachBlunderPredictor,
 )
 from blunder_predictions.blunder_predictor_inputs import BlunderPredictorInput
 from blunder_predictions.positions_sampler import load_samples, read_manifest
@@ -130,7 +130,8 @@ def train_custom_predictor(
         prepared_inputs["test"], batch_size=batch_size, device=device
     )
     predictor_type = (
-        "personalized" if isinstance(model, PersonalizedBlunderPredictor)
+        "rokach_deepfm" if isinstance(model, RokachBlunderPredictor)
+        else "personalized" if isinstance(model, PersonalizedBlunderPredictor)
         else "with_embeddings" if isinstance(model, CustomBlunderPredictorWithEmbeddings)
         else "simple"
     )
@@ -153,6 +154,8 @@ def train_custom_predictor(
     if isinstance(model, PersonalizedBlunderPredictor):
         result["variant"] = model.variant
         result["requested_embedding_dim"] = model.requested_embedding_dim
+    if isinstance(model, RokachBlunderPredictor):
+        result["architecture"] = model.architecture_config
     write_json(result_dir / "metrics.json", result)
     return result
 
@@ -465,9 +468,99 @@ def test():
     
 
 
+
+def main06122026() -> None:
+    """Small matched grid: simple vs concatenation vs Rokach-style DeepFM.
+
+    Use the original split and loss for comparison. Rank configurations on
+    validation F1; test metrics are descriptive and must not drive tuning.
+    Retain checkpoints for subsequent XAI.
+    """
+    configure_logger("06122026")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    seed = 42
+    torch.manual_seed(seed)
+    maia = get_model("maia3-23m", device)
+    base_dir = Path(__file__).resolve().parent
+    samples_path = base_dir / "position_samples" / "enriched-10112026"
+    if not samples_path.exists():
+        raise ValueError(f"Brak katalogu próbek: {samples_path}")
+    inputs = prepare_splits(samples_path, maia.cfg)
+    # Construct the embedding vocabulary from actual training samples only.
+    players = sorted(set(inputs["train"].player_ids))
+    thresholds = tuple(i / 20 for i in range(1, 20))
+    weight_decay = 1e-4
+    linear_hidden_dim = 128
+    pos_weight = torch.tensor([0.85 / 0.15], device=device)
+    pooling_method = "meanmax"
+    summary = []
+
+    for learning_rate, dropout in product((1e-4, 1e-3), (None, 0.2)):
+        kwargs = dict(
+            pos_weight=pos_weight, linear_hidden_dim=linear_hidden_dim,
+            learning_rate=learning_rate, dropout=dropout,
+            pooling_method=pooling_method,
+        )
+        factories = (
+            ("simple", lambda: CustomBlunderPredictor(maia, **kwargs)),
+            ("embedding25", lambda: CustomBlunderPredictorWithEmbeddings(
+                maia, players, embedding_dim=25, **kwargs)),
+            ("rokach_deepfm25", lambda: RokachBlunderPredictor(
+                maia, players, embedding_dim=25, deep_hidden_dim=32,
+                deep_layers=1, head_layers=5, **kwargs)),
+        )
+        for name, factory in factories:
+            experiment_id = (
+                f"{name}_PW-{pos_weight.item():.4g}_LHD-{linear_hidden_dim}"
+                f"_LR-{learning_rate}_WD-{weight_decay}_DROPOUT-{dropout}"
+                f"_PM-{pooling_method}"
+            )
+            result_dir = base_dir / f"dt-06122026_{experiment_id}_predictor_results"
+            metrics_path = result_dir / "metrics.json"
+            if metrics_path.exists() and (result_dir / "probe.pt").exists():
+                result = json.loads(metrics_path.read_text(encoding="utf-8"))
+                log(f"SKIP {experiment_id}: wyniki już istnieją")
+            else:
+                torch.manual_seed(seed)
+                predictor = factory()
+                log(f"TRENING {experiment_id}")
+                result = train_custom_predictor(
+                    predictor, samples_path, result_dir,
+                    prepared_inputs=inputs, epochs=50, patience=5,
+                    weight_decay=weight_decay, thresholds=thresholds,
+                    batch_size=1024, device=device,
+                )
+                del predictor
+            summary.append({
+                "experiment": experiment_id,
+                "predictor": result["predictor"],
+                "validation": result["validation"],
+                "test": result["test"],
+                "threshold": result["threshold"],
+                "seed": seed,
+                "checkpoint": str(result_dir / "probe.pt"),
+            })
+            log(f"WYNIKI {experiment_id}: VAL {result['validation']} | TEST {result['test']}")
+    summary.sort(key=lambda row: row["validation"]["f1"], reverse=True)
+    write_json(base_dir / "dt-06122026-summary.json", {
+        "selection_metric": "validation.f1",
+        "experiments": summary,
+    })
+
+
+# Alias consistent with the older date-based pipelines.
+main_06122026 = main06122026
+
+
 def main() -> None:
-    # main_15112026()
-    test()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--experiment', choices=('06122026', 'test'), default='test')
+    args = parser.parse_args()
+    if args.experiment == '06122026':
+        main06122026()
+    else:
+        test()
 
 
 if __name__ == "__main__":
