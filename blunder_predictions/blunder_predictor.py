@@ -7,7 +7,7 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 
 from .blunder_predictor_inputs import BlunderPredictorInput
-from .maia_features_extractor import MaiaFeatureExtractor
+from .maia_features_extractor import MaiaFeatureExtractor, ParallelMaiaFeatureExtractor
 from .metrics import MetricAccumulator
 
 class AttentionPooling(nn.Module):
@@ -43,9 +43,8 @@ class CustomBlunderPredictor(nn.Module):
         ):
         super().__init__()
         self.backbone = MaiaFeatureExtractor(maia, n_layers=7)
-        
         self.threshold = threshold
-        self.pos_weight = pos_weight
+        self.register_buffer("pos_weight", pos_weight, persistent=False)
         self.linear_hidden_dim = linear_hidden_dim
         self.learning_rate = learning_rate
         
@@ -130,9 +129,10 @@ class CustomBlunderPredictor(nn.Module):
             plys, time_controls, clock_seconds
         )
 
-        return self.head(
-            torch.cat((features, move_features), dim=-1)
-        ).squeeze(-1)
+        return self._head_logits(features, move_features)
+
+    def _head_logits(self, features, move_features, player_indices=None):
+        return self.head(torch.cat((features, move_features), dim=-1)).squeeze(-1)
 
     def prepare_inputs(self, move_samples, progress_label: str) -> BlunderPredictorInput:
         return BlunderPredictorInput.from_samples(
@@ -148,14 +148,21 @@ class CustomBlunderPredictor(nn.Module):
         return params
 
     def _batch_logits(self, samples: BlunderPredictorInput, indices: Tensor, device: str) -> Tensor:
-        return self(
-            samples.tokens[indices].to(device),
-            samples.player_elos[indices].to(device),
-            samples.opponent_elos[indices].to(device),
+        if samples.feature_table is None:
+            activations = self.backbone(
+                samples.token_batch(indices, device),
+                samples.player_elos[indices].to(device), samples.opponent_elos[indices].to(device),
+            )
+        else:
+            activations = samples.feature_table[samples.feature_rows[indices]].to(device)
+        move_features = self.move_features(
             samples.plys[indices].to(device),
             samples.time_controls[indices].to(device),
             samples.clock_seconds[indices].to(device),
-        ).flatten()
+        )
+        players = samples.player_indices
+        return self._head_logits(self.pool_features(activations), move_features,
+                                 players[indices].to(device) if players is not None else None).flatten()
 
     def train_one_epoch(
         self, optimizer, blunder_samples: BlunderPredictorInput,
@@ -208,6 +215,7 @@ class CustomBlunderPredictor(nn.Module):
 
 
 class CustomBlunderPredictorWithEmbeddings(CustomBlunderPredictor):
+    """Concatenate ``num_embeddings`` learned vectors per player, each of size ``embedding_dim``."""
 
     def __init__(
         self,
@@ -219,8 +227,12 @@ class CustomBlunderPredictorWithEmbeddings(CustomBlunderPredictor):
         linear_hidden_dim: int = 128,
         dropout: float | None = None,
         learning_rate: float = 1e-4,
-        pooling_method: str = "mean"
+        pooling_method: str = "mean",
+        num_embeddings: int = 1,
         ):
+        for name, value in (("embedding_dim", embedding_dim), ("num_embeddings", num_embeddings)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
         super().__init__(
             maia,
             threshold=threshold,
@@ -235,13 +247,31 @@ class CustomBlunderPredictorWithEmbeddings(CustomBlunderPredictor):
         self.player_to_idx = {
             player_id: idx + 1 for idx, player_id in enumerate(sorted(set(player_ids)))
         }
+        self.embedding_dim = embedding_dim
+        self.num_embeddings = num_embeddings
+        self.total_embedding_dim = num_embeddings * embedding_dim
+        # Preserve the parameter name used by existing single-embedding checkpoints.
         self.player_embedding = nn.Embedding(
             len(self.player_to_idx) + 1, embedding_dim, padding_idx=0
         )
+        self.additional_player_embeddings = nn.ModuleList([
+            nn.Embedding(len(self.player_to_idx) + 1, embedding_dim, padding_idx=0)
+            for _ in range(num_embeddings - 1)
+        ])
         self.head[0] = nn.Linear(
-            self.pooled_dim + embedding_dim + 4,
+            self.pooled_dim + self.total_embedding_dim + 4,
             linear_hidden_dim
         )
+
+    @property
+    def player_embeddings(self) -> tuple[nn.Embedding, ...]:
+        return (self.player_embedding, *self.additional_player_embeddings)
+
+    def embed_players(self, player_indices: Tensor) -> Tensor:
+        embeddings = torch.cat([
+            embedding(player_indices) for embedding in self.player_embeddings
+        ], dim=-1)
+        return embeddings.masked_fill((player_indices == 0).unsqueeze(-1), 0.0)
 
     def forward(
         self,
@@ -256,9 +286,13 @@ class CustomBlunderPredictorWithEmbeddings(CustomBlunderPredictor):
         )
 
         features = self.pool_features(activations)
-        embeddings = self.player_embedding(player_indices)
-        embeddings = embeddings.masked_fill((player_indices == 0).unsqueeze(-1), 0.0)
         move_features = self.move_features(plys, time_controls, clock_seconds)
+        return self._head_logits(features, move_features, player_indices)
+
+    def _head_logits(self, features, move_features, player_indices=None):
+        if player_indices is None:
+            raise ValueError("Brak indeksów graczy w danych dla modelu z embeddingami")
+        embeddings = self.embed_players(player_indices)
         return self.head(torch.cat((features, embeddings, move_features), dim=-1)).squeeze(-1)
 
     def prepare_inputs(self, move_samples, progress_label: str) -> BlunderPredictorInput:
@@ -270,22 +304,9 @@ class CustomBlunderPredictorWithEmbeddings(CustomBlunderPredictor):
         return (
             list(super().trainable_parameters())
             + list(self.player_embedding.parameters())
+            + list(self.additional_player_embeddings.parameters())
         )
         
-    def _batch_logits(self, samples: BlunderPredictorInput, indices: Tensor, device: str) -> Tensor:
-        if samples.player_indices is None:
-            raise ValueError("Brak indeksów graczy w danych dla modelu z embeddingami")
-        return self(
-            samples.tokens[indices].to(device),
-            samples.player_elos[indices].to(device),
-            samples.opponent_elos[indices].to(device),
-            samples.player_indices[indices].to(device),
-            samples.plys[indices].to(device),
-            samples.time_controls[indices].to(device),
-            samples.clock_seconds[indices].to(device),
-        ).flatten()
-
-
 class PersonalizedBlunderPredictor(
     CustomBlunderPredictorWithEmbeddings
 ):
@@ -295,12 +316,13 @@ class PersonalizedBlunderPredictor(
         player_ids: list[str],
         variant: str = "interaction",
         embedding_dim: int = 8,
+        num_embeddings: int = 1,
         **kwargs
     ):
         if variant not in ("bias", "interaction", "both"):
             raise ValueError(f"Unknown variant: {variant}")
-        if embedding_dim <= 0:
-            raise ValueError("embedding_dim must be positive")
+        if isinstance(embedding_dim, bool) or not isinstance(embedding_dim, int) or embedding_dim <= 0:
+            raise ValueError("embedding_dim must be a positive integer")
 
         actual_dim = 1 if variant == "bias" else embedding_dim
 
@@ -308,6 +330,7 @@ class PersonalizedBlunderPredictor(
             maia,
             player_ids,
             embedding_dim=actual_dim,
+            num_embeddings=num_embeddings,
             **kwargs
         )
 
@@ -323,24 +346,21 @@ class PersonalizedBlunderPredictor(
         )
 
         if variant == "bias":
-            # Jeden uczony bias na gracza, początkowo 0.
-            nn.init.zeros_(self.player_embedding.weight)
+            # Suma uczonych biasów gracza; każdy początkowo 0.
+            for embedding in self.player_embeddings:
+                nn.init.zeros_(embedding.weight)
 
         else:
             # Projektor pozycji do przestrzeni embeddingów.
             self.context_projection = nn.Sequential(
-                nn.Linear(input_dim, embedding_dim),
+                nn.Linear(input_dim, self.total_embedding_dim),
                 nn.Tanh()
             )
 
-            nn.init.normal_(
-                self.player_embedding.weight,
-                mean=0.0,
-                std=0.01
-            )
-
-            with torch.no_grad():
-                self.player_embedding.weight[0].zero_()
+            for embedding in self.player_embeddings:
+                nn.init.normal_(embedding.weight, mean=0.0, std=0.01)
+                with torch.no_grad():
+                    embedding.weight[0].zero_()
 
         if variant == "both":
             self.player_bias = nn.Embedding(
@@ -350,46 +370,22 @@ class PersonalizedBlunderPredictor(
             )
             nn.init.zeros_(self.player_bias.weight)
 
-    def forward(
-        self,
-        tokens: Tensor,
-        self_elos: Tensor,
-        oppo_elos: Tensor,
-        player_indices: Tensor,
-        plys: Tensor,
-        time_controls: Tensor,
-        clock_seconds: Tensor
-    ) -> Tensor:
-
-        activations = self.backbone(
-            tokens, self_elos, oppo_elos
-        )
-
-        features = self.pool_features(activations)
-
-        move_features = self.move_features(
-            plys, time_controls, clock_seconds
-        )
-
+    def _head_logits(self, features, move_features, player_indices=None):
+        if player_indices is None:
+            raise ValueError("Brak indeksów graczy w danych dla modelu z embeddingami")
         x = torch.cat(
             (features, move_features), dim=-1
         )
 
         # Ogólna predykcja niezależna od ID gracza
         base_logits = self.head(x).squeeze(-1)
+        player_emb = self.embed_players(player_indices)
 
         if self.variant == "bias":
-            bias = self.player_embedding(
-                player_indices
-            ).squeeze(-1)
-
-            return base_logits + bias
+            return base_logits + player_emb.sum(dim=-1)
 
         # Interakcja pozycja × gracz
         context = self.context_projection(x)
-        player_emb = self.player_embedding(
-            player_indices
-        )
 
         interaction = (
             (context * player_emb).sum(dim=-1)
@@ -403,6 +399,7 @@ class PersonalizedBlunderPredictor(
         bias = self.player_bias(
             player_indices
         ).squeeze(-1)
+        bias = bias.masked_fill(player_indices == 0, 0.0)
 
         return base_logits + bias + interaction
 

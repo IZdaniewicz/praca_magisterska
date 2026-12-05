@@ -98,6 +98,13 @@ class MoveSample:
 
 
 @dataclass(frozen=True)
+class PreMoveClockSample(MoveSample):
+    """MoveSample z zegarem gracza przed wykonaniem ruchu (format JSONL v2 samplera)."""
+
+    clock_seconds: float
+
+
+@dataclass(frozen=True)
 class _Player:
     player_id: str
     name: str
@@ -460,11 +467,15 @@ def iter_samples(
     """Czytaj leniwie jeden zbiór lub wszystkie; opcjonalnie filtruj gracza."""
     if split is not None and split not in SPLITS:
         raise ValueError(f"Nieznany zbiór: {split}")
+    sample_type = MoveSample
+    if (Path(dataset_dir) / "manifest.json").is_file():
+        if read_manifest(dataset_dir).get("clock_seconds") == "before_move":
+            sample_type = PreMoveClockSample
     player_id = player.casefold() if player is not None else None
     for name in (split,) if split is not None else SPLITS:
         with (Path(dataset_dir) / f"{name}.jsonl").open(encoding="utf-8") as stream:
             for line in stream:
-                sample = MoveSample(**json.loads(line))
+                sample = sample_type(**json.loads(line))
                 if player_id is None or sample.player_id == player_id:
                     yield sample
 

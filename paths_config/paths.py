@@ -46,7 +46,7 @@ def _stockfish_path() -> Path:
     return Path(on_path) if on_path else local
 
 
-STOCKFISH_PATH = _stockfish_path()
+STOCKFISH_PATH = Path("/home/injectmyrepo/igor_z_praca_magisterska/stockfish/stockfish-linux-x86-64-universal")
 LICHESS_GAMES_2026_05_PATH = _data_file("lichess_db_standard_rated_2026-05.pgn.zst")
 LICHESS_GAMES_2026_10_PATH = _data_file("lichess_db_standard_rated_2026-10.pgn.zst")
 LICHESS_PUZZLE_PATH = _data_file("lichess_db_puzzle.csv.zst")

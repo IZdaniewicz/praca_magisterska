@@ -12,9 +12,13 @@ dependencies = [
     "python-chess>=1.999,<2",
     "zstandard>=0.22,<1",
     "stockfish>=3,<6",
+    "filelock>=3",
     "matplotlib>=3.8,<4",
     "numpy>=1.26,<3",
+    "huggingface-hub>=0.28,<3",
+    "duckdb>=1.4,<2",
+    "pyarrow>=19",
 ]
 
 [tool.setuptools]
-packages = ["blunder_predictions", "lichess_readers", "linear_probes", "paths_config"]
+packages = ["blunder_predictions", "lichess_readers", "paths_config"]

@@ -3,6 +3,7 @@
 import unittest
 import json
 import tempfile
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -55,10 +56,11 @@ class PersonalizedBlunderPredictorTests(unittest.TestCase):
     def tearDown(self):
         torch.set_num_threads(self.previous_num_threads)
 
-    def make_model(self, variant, embedding_dim, pooling_method):
+    def make_model(self, variant, embedding_dim, pooling_method, num_embeddings=1):
         model = PersonalizedBlunderPredictor(
             self.maia, ["a", "b"], variant=variant,
             embedding_dim=embedding_dim, pooling_method=pooling_method,
+            num_embeddings=num_embeddings,
             dropout=0.2,
         )
         model.backbone = DummyBackbone(self.maia)
@@ -66,13 +68,14 @@ class PersonalizedBlunderPredictorTests(unittest.TestCase):
 
     def test_all_variants_and_dimensions_train_through_pipeline_interface(self):
         for variant in ("bias", "interaction", "both"):
-            for dim in (8, 32, 64):
+            for dim, count in product((8, 32, 64), (1, 3)):
                 for pooling in ("attention", "meanmax"):
-                    with self.subTest(variant=variant, dim=dim, pooling=pooling):
-                        model = self.make_model(variant, dim, pooling)
+                    with self.subTest(variant=variant, dim=dim, count=count, pooling=pooling):
+                        model = self.make_model(variant, dim, pooling, count)
                         samples = self.samples.with_player_indices(model.player_to_idx)
                         self.assertEqual(samples.player_indices.tolist(), [1, 2, 0])
                         self.assertEqual(model.requested_embedding_dim, dim)
+                        self.assertEqual(len(model.player_embeddings), count)
                         self.assertEqual(
                             model.player_embedding.embedding_dim,
                             1 if variant == "bias" else dim,
@@ -100,8 +103,9 @@ class PersonalizedBlunderPredictorTests(unittest.TestCase):
 
                         loss = F.binary_cross_entropy_with_logits(logits, samples.labels)
                         loss.backward()
-                        self.assertGreater(model.player_embedding.weight.grad[1].abs().sum().item(), 0)
-                        self.assertEqual(model.player_embedding.weight.grad[0].abs().sum().item(), 0)
+                        for embedding in model.player_embeddings:
+                            self.assertGreater(embedding.weight.grad[1].abs().sum().item(), 0)
+                            self.assertEqual(embedding.weight.grad[0].abs().sum().item(), 0)
                         if variant != "bias":
                             self.assertGreater(
                                 model.context_projection[0].weight.grad.abs().sum().item(), 0,
@@ -123,13 +127,40 @@ class PersonalizedBlunderPredictorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             PersonalizedBlunderPredictor(self.maia, ["a"], embedding_dim=0)
 
+    def test_multiple_biases_sum_to_one_player_offset(self):
+        model = self.make_model("bias", 64, "meanmax", num_embeddings=3).eval()
+        samples = self.samples.with_player_indices(model.player_to_idx)
+        indices = torch.arange(3)
+        before = model._batch_logits(samples, indices, "cpu")
+        with torch.no_grad():
+            for embedding, value in zip(model.player_embeddings, (0.25, 0.5, 0.75)):
+                embedding.weight[1, 0] = value
+        after = model._batch_logits(samples, indices, "cpu")
+        torch.testing.assert_close(after - before, torch.tensor([1.5, 0.0, 0.0]))
+
+    def test_unknown_player_has_no_personalization_even_with_nonzero_padding(self):
+        for variant in ("bias", "interaction", "both"):
+            with self.subTest(variant=variant):
+                model = self.make_model(variant, 8, "mean", num_embeddings=3).eval()
+                samples = self.samples.with_player_indices(model.player_to_idx)
+                indices = torch.arange(3)
+                before = model._batch_logits(samples, indices, "cpu")
+                with torch.no_grad():
+                    for embedding in model.player_embeddings:
+                        embedding.weight[0].fill_(10)
+                    if variant == "both":
+                        model.player_bias.weight[0].fill_(10)
+                torch.testing.assert_close(model._batch_logits(samples, indices, "cpu"), before)
+
     def test_pipeline_saves_variant_and_effective_dimension(self):
         prepared = {split: self.samples for split in ("train", "validation", "test")}
         with tempfile.TemporaryDirectory() as directory:
-            for variant, requested_dim, effective_dim in (("bias", 8, 1), ("both", 32, 32)):
-                with self.subTest(variant=variant):
-                    model = self.make_model(variant, requested_dim, "attention")
-                    result_dir = Path(directory) / variant
+            for (variant, requested_dim, effective_dim), count in product(
+                (("bias", 8, 1), ("both", 32, 32)), (1, 3)
+            ):
+                with self.subTest(variant=variant, count=count):
+                    model = self.make_model(variant, requested_dim, "attention", count)
+                    result_dir = Path(directory) / f"{variant}-{count}"
                     result = train_custom_predictor(
                         model, directory, result_dir,
                         epochs=1, prepared_inputs=prepared, batch_size=2,
@@ -140,8 +171,21 @@ class PersonalizedBlunderPredictorTests(unittest.TestCase):
                     self.assertEqual(result["variant"], variant)
                     self.assertEqual(result["requested_embedding_dim"], requested_dim)
                     self.assertEqual(result["embedding_dim"], effective_dim)
+                    self.assertEqual(result["num_embeddings"], count)
+                    self.assertEqual(saved["num_embeddings"], count)
+                    self.assertEqual(saved["total_embedding_dim"], count * effective_dim)
                     self.assertEqual(saved["predictor"], "personalized")
                     self.assertTrue((result_dir / "probe.pt").exists())
+                    restored = self.make_model(
+                        saved["variant"], saved["requested_embedding_dim"], "attention",
+                        saved["num_embeddings"],
+                    ).eval()
+                    restored.load_state_dict(torch.load(result_dir / "probe.pt", weights_only=True))
+                    samples = self.samples.with_player_indices(saved["player_to_idx"])
+                    torch.testing.assert_close(
+                        restored._batch_logits(samples, torch.arange(3), "cpu"),
+                        model._batch_logits(samples, torch.arange(3), "cpu"),
+                    )
 
 
 if __name__ == "__main__":

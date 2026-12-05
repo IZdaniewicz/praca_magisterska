@@ -12,3 +12,22 @@ data/
 build/
 dist/
 *.egg-info/
+
+# Artefakty generowane lokalnie
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+/.env
+/.env.*
+!/.env.example
+/blunder_predictions/dt-[0-9]*/
+/blunder_predictions/evaluation_cache/
+/blunder_predictions/position_samples/
+/blunder_predictions/*experiments-logger.txt
+/rapids_sampler/games.pgn
+/rapids_sampler/manifest.json
+/rapids_sampler/*.jsonl
+
+# CSV tylko w podsumowaniach analiz
+!/blunder_predictions/results_analysis/**/*.csv
