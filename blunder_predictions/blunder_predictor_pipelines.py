@@ -1,6 +1,10 @@
 
 import json
+import hashlib
+import pickle
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from zipfile import BadZipFile
 
 import torch
 from torch import Tensor, nn
@@ -10,8 +14,13 @@ from blunder_predictions.blunder_predictor import (
     PersonalizedBlunderPredictor, RokachBlunderPredictor,
 )
 from blunder_predictions.blunder_predictor_inputs import BlunderPredictorInput
+from blunder_predictions.board_cache import BoardTokenCache
+from blunder_predictions.cuda_training import fit_training_batch, training_device
+from blunder_predictions.feature_cache import prepare_features
+from blunder_predictions.maia_features_extractor import MaiaFeatureExtractor
 from blunder_predictions.positions_sampler import load_samples, read_manifest
-from blunder_predictions.stockfish_helper import get_shared_engine
+from blunder_predictions.stockfish_helper import DEFAULT_DEPTH, DEFAULT_CPL, DEFAULT_THREADS, get_shared_engine
+from paths_config.paths import STOCKFISH_PATH
 
 def shared_print(txt:str, targets: list):
     print(txt, flush=True)
@@ -52,17 +61,198 @@ def write_json(path: Path, value: dict) -> None:
 
 
 
-def prepare_splits(data_dir: str | Path, cfg) -> dict[str, BlunderPredictorInput]:
+def cache_directory(data_dir, cache_dir):
+    return Path(cache_dir) if cache_dir is not None else Path(data_dir).resolve().parent / ".blunder_cache"
+
+
+def _split_identity(path, signature):
+    digest = signature.copy()
+    count, tail = 0, b""
+    with path.open("rb") as source:
+        while block := source.read(1024 * 1024):
+            digest.update(block)
+            count += block.count(b"\n")
+            tail = block[-1:]
+    return digest.hexdigest(), count + int(bool(tail) and tail != b"\n")
+
+
+def prepare_splits(data_dir: str | Path, cfg, cache_dir: str | Path | None = None) -> dict[str, BlunderPredictorInput]:
+    data_dir = Path(data_dir)
+    root = cache_directory(data_dir, cache_dir)
+    boards = BoardTokenCache(root)
+    splits_dir = root / "splits"
+    splits_dir.mkdir(parents=True, exist_ok=True)
+    manifest = data_dir / "manifest.json"
+    binary = STOCKFISH_PATH.stat() if STOCKFISH_PATH.is_file() else None
+    signature = hashlib.sha256(json.dumps((
+        "packed-maia-input-v2", cfg.history, cfg.include_time_info,
+        DEFAULT_DEPTH, DEFAULT_CPL, DEFAULT_THREADS, str(STOCKFISH_PATH),
+        (binary.st_size, binary.st_mtime_ns) if binary else None,
+    )).encode())
+    if manifest.is_file():
+        signature.update(manifest.read_bytes())
     prepared = {}
     for split in ("train", "validation", "test"):
+        key, count = _split_identity(data_dir / f"{split}.jsonl", signature)
+        path = splits_dir / f"{split}-{key}.pt"
+        if path.is_file():
+            try:
+                payload = torch.load(path, map_location="cpu", weights_only=True)
+                values = BlunderPredictorInput(**payload)
+                n = len(values)
+                if (not n or n != count or values.stored_tokens.shape != (n, 64)
+                        or values.stored_tokens.dtype != torch.uint8 or values.history != cfg.history
+                        or values.include_time_info != cfg.include_time_info
+                        or (cfg.include_time_info and getattr(values.token_times, "shape", None) != (n, 3))
+                        or any(len(payload[field]) != n for field in _ROW_FIELDS)):
+                    raise ValueError("niezgodne wymiary")
+            except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, EOFError,
+                    IndexError, BadZipFile, pickle.UnpicklingError) as error:
+                log(f"Odbudowa {split} po błędzie odczytu cache ({error})")
+            else:
+                log(f">> {split.upper()} z cache, {n} próbek")
+                prepared[split] = values
+                continue
         log(f"PRZYGOTOWANIE PRÓBEK {split.upper()}...")
-        prepared[split] = BlunderPredictorInput.from_samples(
-            cfg, load_samples(data_dir, split=split), split.upper()
+        values = BlunderPredictorInput.from_samples(
+            cfg, load_samples(data_dir, split=split), split.upper(), board_cache=boards
         )
-    engine = get_shared_engine()
-    engine.save_cache()
-    log(f">> Cache Stockfisha: {engine.prepared_inputs} wejść, {engine.new_evaluations} nowych ewaluacji")
+        get_shared_engine().save_cache()
+        payload = {field: getattr(values, field) for field in _ROW_FIELDS}
+        payload.update(tokens=values.stored_tokens, history=values.history,
+                       include_time_info=values.include_time_info, token_times=values.token_times)
+        with NamedTemporaryFile(dir=splits_dir, suffix=".part", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            torch.save(payload, tmp_path)
+            tmp_path.replace(path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        prepared[split] = values
     return prepared
+
+
+_ROW_FIELDS = ("player_elos", "opponent_elos", "player_ids", "plys", "time_controls",
+               "clock_seconds", "labels")
+
+
+def format_dict(dct: dict) -> str:
+    for key in dct:
+        if(dct[key] is list):
+            return
+
+def train_custom_predictor(
+    predictor: CustomBlunderPredictor,
+    data_dir: str | Path,
+    result_dir: str | Path,
+    epochs: int = 100,
+    prepared_inputs: dict[str, BlunderPredictorInput] | None = None,
+    patience: int = 8,
+    device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    batch_size: int = 1024,
+    weight_decay: float = 1e-3,
+    thresholds: tuple[float, ...] | None = None,
+    cache_dir: str | Path | None = None,
+    feature_batch_size: int = 256,
+    cache_features: bool = True,
+    parallel_features: bool = False,
+) -> dict:
+    result_dir = Path(result_dir)
+    result_dir.mkdir(parents=True, exist_ok=True)
+    
+    checkpoint_path = result_dir / "probe.pt"
+    multi_gpu = (cache_features and parallel_features and torch.device(device) == torch.device("cuda")
+                 and torch.cuda.device_count() > 1)
+    print(f"multi_gpu = {multi_gpu}")
+    primary, budget = training_device(device, parallel_features=multi_gpu)
+    model = predictor.to(primary)
+    if prepared_inputs is None:
+        prepared_inputs = prepare_splits(data_dir, model.backbone.maia.cfg, cache_dir)
+    if cache_features and isinstance(model.backbone, MaiaFeatureExtractor):
+        prepared_inputs = prepare_features(
+            model.backbone, prepared_inputs, cache_directory(data_dir, cache_dir),
+            primary, budget, multi_gpu=multi_gpu, batch_size=feature_batch_size, log=log,
+        )
+        if primary.type == "cuda":
+            torch.cuda.empty_cache()  # Release secondary replicas before training the head.
+    if isinstance(model, CustomBlunderPredictorWithEmbeddings):
+        prepared_inputs = {
+            split: values.with_player_indices(model.player_to_idx)
+            for split, values in prepared_inputs.items()
+        }
+    device = primary
+    batch_size = fit_training_batch(model, prepared_inputs["train"], device, batch_size)
+    limit = f", limit karty {budget / 1e9:g} GB" if budget else ""
+    log(f">> Trening głowicy na {device}, batch_size={batch_size}{limit}")
+    optimizer = torch.optim.AdamW(
+        model.trainable_parameters(), lr=predictor.learning_rate, weight_decay=weight_decay
+    )
+    best_loss, best_epoch, best_validation = float("inf"), 0, None
+    stale_epochs = 0
+    history = []
+    for epoch in range(1, epochs + 1):
+        train = model.train_one_epoch(
+            optimizer, prepared_inputs["train"], epoch=epoch,
+            batch_size=batch_size, device=device,
+        )
+        validation = model.evaluate_predictor(
+            prepared_inputs["validation"], batch_size=batch_size, device=device
+        )
+        history.append({"epoch": epoch, "train": train, "validation": validation})
+        log(f"WALIDACJA {epoch}: {validation}")
+        if validation["loss"] < best_loss - 1e-4:
+            best_loss, best_epoch, best_validation = validation["loss"], epoch, validation
+            stale_epochs = 0
+            save_checkpoint(checkpoint_path, model)
+        else:
+            stale_epochs += 1
+            if stale_epochs >= patience:
+                break
+
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(checkpoint)
+    if thresholds is not None:
+        validation_by_threshold = model.evaluate_predictor_thresholds(
+            prepared_inputs["validation"], thresholds, batch_size=batch_size, device=device
+        )
+        chosen_threshold = max(
+            thresholds, key=lambda threshold: validation_by_threshold[threshold]["f1"]
+        )
+        model.threshold = chosen_threshold
+        best_validation = validation_by_threshold[chosen_threshold]
+        log(f"WYBRANY PRÓG {chosen_threshold}: F1 walidacji {best_validation['f1']:.4f}")
+    test = model.evaluate_predictor(
+        prepared_inputs["test"], batch_size=batch_size, device=device
+    )
+    predictor_type = (
+        "personalized" if isinstance(model, PersonalizedBlunderPredictor)
+        else "with_embeddings" if isinstance(model, CustomBlunderPredictorWithEmbeddings)
+        else "simple"
+    )
+    result = {
+        "predictor": predictor_type,
+        "best_epoch": best_epoch,
+        "epochs_run": len(history),
+        "batch_size": batch_size,
+        "threshold": model.threshold,
+        "validation": best_validation,
+        "test": test,
+        "history": history,
+    }
+    if thresholds is not None:
+        result["validation_by_threshold"] = {
+            str(threshold): validation_by_threshold[threshold] for threshold in thresholds
+        }
+    if isinstance(model, CustomBlunderPredictorWithEmbeddings):
+        result["player_to_idx"] = model.player_to_idx
+        result["embedding_dim"] = model.embedding_dim
+        result["num_embeddings"] = model.num_embeddings
+        result["total_embedding_dim"] = model.total_embedding_dim
+    if isinstance(model, PersonalizedBlunderPredictor):
+        result["variant"] = model.variant
+        result["requested_embedding_dim"] = model.requested_embedding_dim
+    write_json(result_dir / "metrics.json", result)
+    return result
 
 
 def train_custom_predictor(
@@ -478,11 +668,11 @@ def main06122026() -> None:
     """
     configure_logger("06122026")
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    seed = 42
+    seed = 313151
     torch.manual_seed(seed)
     maia = get_model("maia3-23m", device)
     base_dir = Path(__file__).resolve().parent
-    samples_path = base_dir / "position_samples" / "enriched-10112026"
+    samples_path = base_dir / "position_samples" / "advanced-rapid-2024-01_2024-07"
     if not samples_path.exists():
         raise ValueError(f"Brak katalogu próbek: {samples_path}")
     inputs = prepare_splits(samples_path, maia.cfg)

@@ -17,4 +17,4 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["blunder_predictions", "lichess_readers", "linear_probes", "paths_config"]
+packages = ["blunder_predictions", "lichess_readers", "paths_config"]
