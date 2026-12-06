@@ -17,8 +17,6 @@ from blunder_predictions.blunder_predictor import (
 from blunder_predictions.blunder_predictor_pipelines import read_manifest, train_custom_predictor, log, get_model, configure_logger,save_checkpoint,shared_print, prepare_splits, product
 from blunder_predictions.blunder_predictor_inputs import BlunderPredictorInput
 from blunder_predictions.board_cache import BoardTokenCache
-from blunder_predictions.cuda_training import fit_training_batch, training_device
-from blunder_predictions.feature_cache import prepare_features
 from blunder_predictions.maia_features_extractor import MaiaFeatureExtractor
 from blunder_predictions.positions_sampler import load_samples, read_manifest
 from blunder_predictions.stockfish_helper import DEFAULT_DEPTH, DEFAULT_CPL, DEFAULT_THREADS, get_shared_engine

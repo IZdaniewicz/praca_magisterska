@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from .blunder_predictor_inputs import BlunderPredictorInput
 from .maia_features_extractor import MaiaFeatureExtractor
 from .metrics import MetricAccumulator
+from .predictor_heads import GatedAttentionPooling, SquareEncoder, make_classifier
 
 class AttentionPooling(nn.Module):
     def __init__(self, dim: int):
@@ -39,57 +40,71 @@ class CustomBlunderPredictor(nn.Module):
         linear_hidden_dim: int = 128,
         learning_rate: float = 1e-4,
         dropout: float | None = None,
-        pooling_method: str = "mean"
+        pooling_method: str = "mean",
+        head_architecture: str = "mlp",
+        head_depth: int = 2,
+        token_dim: int = 64,
+        attention_heads: int = 4,
+        fixed_backbone_elo: float | None = None,
         ):
         super().__init__()
-        self.backbone = MaiaFeatureExtractor(maia, n_layers=7)
+        self.backbone = MaiaFeatureExtractor(maia, n_layers=7, fixed_elo=fixed_backbone_elo)
         
         self.threshold = threshold
         self.pos_weight = pos_weight
         self.linear_hidden_dim = linear_hidden_dim
         self.learning_rate = learning_rate
         
+        if head_architecture not in ("mlp", "residual_mlp", "token_projection", "cnn", "transformer"):
+            raise ValueError(f"Unknown head architecture: {head_architecture}")
+        if min(head_depth, token_dim, attention_heads) <= 0 or linear_hidden_dim < 2:
+            raise ValueError("Head dimensions/depth must be positive; hidden_dim >= 2")
+        if dropout is not None and not 0 <= dropout < 1:
+            raise ValueError("dropout must be in [0, 1)")
+        self.head_architecture = head_architecture
+        self.square_encoder = nn.Identity()
+        feature_dim = maia.cfg.dim_vit
+        if head_architecture in ("token_projection", "cnn", "transformer"):
+            self.square_encoder = SquareEncoder(
+                feature_dim, token_dim, head_architecture, head_depth,
+                attention_heads, dropout or 0.0,
+            )
+            feature_dim = token_dim
+        self.architecture_config = {
+            "head_architecture": head_architecture, "head_depth": head_depth,
+            "token_dim": token_dim, "attention_heads": attention_heads,
+            "linear_hidden_dim": linear_hidden_dim, "dropout": dropout,
+            "pooling_method": pooling_method, "backbone_layers": 7,
+            "fixed_backbone_elo": fixed_backbone_elo,
+        }
         self.pooling_method = pooling_method
         self.attention_pooling = None
 
         if pooling_method == "mean":
-            self.pooled_dim = maia.cfg.dim_vit
+            self.pooled_dim = feature_dim
 
         elif pooling_method == "meanmax":
-            self.pooled_dim = 2 * maia.cfg.dim_vit
+            self.pooled_dim = 2 * feature_dim
 
         elif pooling_method == "attention":
             self.attention_pooling = AttentionPooling(
-                maia.cfg.dim_vit
+                feature_dim
             )
-            self.pooled_dim = maia.cfg.dim_vit
+            self.pooled_dim = feature_dim
             
         
-        if(dropout is not None): 
-            self.head = nn.Sequential(
-                nn.Linear(self.pooled_dim + 4, linear_hidden_dim),
-                nn.LayerNorm(linear_hidden_dim),
-                nn.GELU(),
-                nn.Dropout(p=dropout),
-
-                nn.Linear(linear_hidden_dim, linear_hidden_dim // 2),
-                nn.GELU(),
-                nn.Dropout(p=dropout),
-
-                nn.Linear(linear_hidden_dim // 2, 1),
-            )
+        elif pooling_method == "gated_attention":
+            self.attention_pooling = GatedAttentionPooling(feature_dim, token_dim)
+            self.pooled_dim = feature_dim
         else:
-            self.head = nn.Sequential(
-                nn.Linear(self.pooled_dim + 4, linear_hidden_dim),
-                nn.LayerNorm(linear_hidden_dim),
-                nn.GELU(),
+            raise ValueError(f"Unknown pooling method: {pooling_method}")
 
-                nn.Linear(linear_hidden_dim, linear_hidden_dim // 2),
-                nn.GELU(),
+        self.head = make_classifier(
+            self.pooled_dim + 4, linear_hidden_dim, dropout, head_architecture, head_depth
+        )
 
-                nn.Linear(linear_hidden_dim // 2, 1),
-            )
     def pool_features(self, activations: Tensor) -> Tensor:
+        activations = self.square_encoder(activations)
         if self.pooling_method == "mean":
             return activations.mean(dim=1)
 
@@ -99,7 +114,7 @@ class CustomBlunderPredictor(nn.Module):
                 activations.amax(dim=1)
             ], dim=-1)
 
-        elif self.pooling_method == "attention":
+        elif self.pooling_method in ("attention", "gated_attention"):
             return self.attention_pooling(activations)
 
         raise ValueError(
@@ -140,7 +155,7 @@ class CustomBlunderPredictor(nn.Module):
         )
 
     def trainable_parameters(self):
-        params = list(self.head.parameters())
+        params = list(self.head.parameters()) + list(self.square_encoder.parameters())
 
         if self.attention_pooling is not None:
             params += list(self.attention_pooling.parameters())
@@ -149,7 +164,7 @@ class CustomBlunderPredictor(nn.Module):
 
     def _batch_logits(self, samples: BlunderPredictorInput, indices: Tensor, device: str) -> Tensor:
         return self(
-            samples.tokens[indices].to(device),
+            samples.token_batch(indices, device),
             samples.player_elos[indices].to(device),
             samples.opponent_elos[indices].to(device),
             samples.plys[indices].to(device),
@@ -219,7 +234,12 @@ class CustomBlunderPredictorWithEmbeddings(CustomBlunderPredictor):
         linear_hidden_dim: int = 128,
         dropout: float | None = None,
         learning_rate: float = 1e-4,
-        pooling_method: str = "mean"
+        pooling_method: str = "mean",
+        head_architecture: str = "mlp",
+        head_depth: int = 2,
+        token_dim: int = 64,
+        attention_heads: int = 4,
+        fixed_backbone_elo: float | None = None,
         ):
         super().__init__(
             maia,
@@ -228,7 +248,10 @@ class CustomBlunderPredictorWithEmbeddings(CustomBlunderPredictor):
             linear_hidden_dim=linear_hidden_dim,
             learning_rate=learning_rate,
             dropout=dropout,
-            pooling_method=pooling_method
+            pooling_method=pooling_method,
+            head_architecture=head_architecture, head_depth=head_depth,
+            token_dim=token_dim, attention_heads=attention_heads,
+            fixed_backbone_elo=fixed_backbone_elo,
         )
         if not player_ids:
             raise ValueError("Embeddingi wymagają identyfikatorów graczy z treningu")
@@ -276,7 +299,7 @@ class CustomBlunderPredictorWithEmbeddings(CustomBlunderPredictor):
         if samples.player_indices is None:
             raise ValueError("Brak indeksów graczy w danych dla modelu z embeddingami")
         return self(
-            samples.tokens[indices].to(device),
+            samples.token_batch(indices, device),
             samples.player_elos[indices].to(device),
             samples.opponent_elos[indices].to(device),
             samples.player_indices[indices].to(device),
@@ -439,6 +462,8 @@ class RokachBlunderPredictor(CustomBlunderPredictorWithEmbeddings):
         linear_hidden_dim: int = 256, dropout: float | None = None,
         **kwargs,
     ):
+        if kwargs.get("head_architecture") == "residual_mlp":
+            raise ValueError("Rokach has its own fusion MLP; use mlp or a square encoder")
         if min(embedding_dim, board_hidden_dim, deep_hidden_dim,
                deep_layers, head_layers, linear_hidden_dim) <= 0:
             raise ValueError("Dimensions and layer counts must be positive")
@@ -465,6 +490,8 @@ class RokachBlunderPredictor(CustomBlunderPredictorWithEmbeddings):
             nn.Linear(linear_hidden_dim, 1),
         )
         self.architecture_config = {
+            **self.architecture_config,
+            "fusion_head": "rokach_deepfm",
             "embedding_dim": embedding_dim,
             "board_hidden_dim": board_hidden_dim,
             "deep_hidden_dim": deep_hidden_dim,

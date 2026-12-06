@@ -98,6 +98,11 @@ class MoveSample:
 
 
 @dataclass(frozen=True)
+class PreMoveClockSample(MoveSample):
+    """Sample whose clock_seconds is already measured BEFORE the move."""
+
+
+@dataclass(frozen=True)
 class _Player:
     player_id: str
     name: str
@@ -461,10 +466,14 @@ def iter_samples(
     if split is not None and split not in SPLITS:
         raise ValueError(f"Nieznany zbiór: {split}")
     player_id = player.casefold() if player is not None else None
+    manifest_path = Path(dataset_dir) / "manifest.json"
+    before_move = (read_manifest(dataset_dir).get("clock_seconds") == "before_move"
+                   if manifest_path.is_file() else False)
+    sample_class = PreMoveClockSample if before_move else MoveSample
     for name in (split,) if split is not None else SPLITS:
         with (Path(dataset_dir) / f"{name}.jsonl").open(encoding="utf-8") as stream:
             for line in stream:
-                sample = MoveSample(**json.loads(line))
+                sample = sample_class(**json.loads(line))
                 if player_id is None or sample.player_id == player_id:
                     yield sample
 

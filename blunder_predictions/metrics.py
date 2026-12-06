@@ -50,6 +50,12 @@ class MetricAccumulator:
         auc_pairs = (self.positive_hist.double() *
                      (lower_negatives.double() + 0.5 * self.negative_hist)).sum().item()
         auc = auc_pairs / (positive * negative) if positive and negative else None
+        # Step-wise AP over the same quantized scores; not trapezoidal PR-AUC.
+        high_positives = self.positive_hist.flip(0).double()
+        cumulative_positive = high_positives.cumsum(0)
+        cumulative_count = cumulative_positive + self.negative_hist.flip(0).double().cumsum(0)
+        ap = ((high_positives * cumulative_positive / cumulative_count.clamp_min(1)).sum().item()
+              / positive) if positive else None
         return {
             "count": self.count, "positive": positive, "negative": negative,
             "loss": self.loss_sum / self.count,
@@ -57,5 +63,6 @@ class MetricAccumulator:
             "balanced_accuracy": (recall + specificity) / 2 if positive and negative else None,
             "precision": precision, "recall": recall, "f1": f1,
             "roc_auc_approx": auc,
+            "average_precision_approx": ap,
             "tp": self.tp, "fp": self.fp, "fn": self.fn, "tn": self.tn,
         }

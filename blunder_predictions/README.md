@@ -1,5 +1,20 @@
 # Predyktory błędów
 
+## Nowe porównanie architektur (06122026)
+
+```bash
+python sandbox_architectures.py --dry-run
+python sandbox_architectures.py --device cuda:1
+```
+
+Z katalogu głównego projektu: 12 treningów (baseline, residual MLP, gated attention,
+kontrola projekcji, CNN i Transformer; każdy bez/z embeddingiem gracza). Stałe Elo 1500 w MAIA,
+pozostałe ustawienia jak w aktywnej części `sandbox.py`. Wybór architektury po
+walidacji, checkpointy pozostają zapisane. Uzasadnienie naukowe, ograniczenia,
+parametry i kolejne eksperymenty: [ARCHITECTURE_EXPERIMENTS.md](ARCHITECTURE_EXPERIMENTS.md).
+
+## Starsze eksperymenty
+
 Po instalacji zależności uruchom z katalogu projektu:
 
 ```powershell

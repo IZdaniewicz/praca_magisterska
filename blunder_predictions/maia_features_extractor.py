@@ -2,11 +2,12 @@ import torch
 import torch.nn as nn
 
 class MaiaFeatureExtractor(nn.Module):
-    def __init__(self, maia, n_layers=7):
+    def __init__(self, maia, n_layers=7, fixed_elo=None):
         super().__init__()
 
         self.maia = maia
         self.n_layers = n_layers
+        self.fixed_elo = fixed_elo
 
         for param in self.maia.parameters():
             param.requires_grad_(False)
@@ -31,6 +32,11 @@ class MaiaFeatureExtractor(nn.Module):
                 n_features += 3
 
             tokens = tokens[:, :, :n_features]
+
+            # Optional controlled ablation; raw Elo metadata remains unchanged.
+            if self.fixed_elo is not None:
+                self_elos = torch.full_like(self_elos, self.fixed_elo, dtype=torch.float32)
+                oppo_elos = torch.full_like(oppo_elos, self.fixed_elo, dtype=torch.float32)
 
             # 2. Embedding ELO
             self_emb = self.maia.interpolate_elo(self_elos)
