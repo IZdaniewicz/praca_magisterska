@@ -420,3 +420,97 @@ class PersonalizedBlunderPredictor(
             )
 
         return params
+
+
+class RokachBlunderPredictor(CustomBlunderPredictorWithEmbeddings):
+    """DeepFM-inspired MAIA3 adaptation of Rokach & Shapira (2026).
+
+    https://doi.org/10.1007/s10489-026-07131-2, section 3.1.
+    Two independently learned player embeddings; a deep branch and a
+    scalar player-board dot product are fused by a nonlinear head.
+    Uses pooled frozen MAIA activations instead of the original CrazyAra CNN.
+    Returns logits, not probabilities, for the existing BCEWithLogitsLoss.
+    """
+
+    def __init__(
+        self, maia, player_ids: list[str], embedding_dim: int = 25,
+        board_hidden_dim: int = 500, deep_hidden_dim: int = 64,
+        deep_layers: int = 2, head_layers: int = 4,
+        linear_hidden_dim: int = 256, dropout: float | None = None,
+        **kwargs,
+    ):
+        if min(embedding_dim, board_hidden_dim, deep_hidden_dim,
+               deep_layers, head_layers, linear_hidden_dim) <= 0:
+            raise ValueError("Dimensions and layer counts must be positive")
+        super().__init__(
+            maia, player_ids, embedding_dim=embedding_dim,
+            linear_hidden_dim=linear_hidden_dim, dropout=dropout, **kwargs,
+        )
+        self.factor_embedding = nn.Embedding(
+            len(self.player_to_idx) + 1, embedding_dim, padding_idx=0
+        )
+        self.board_projection = nn.Sequential(
+            nn.Linear(self.pooled_dim, board_hidden_dim), nn.ReLU()
+        )
+        self.factor_projection = nn.Sequential(
+            nn.Linear(self.pooled_dim, embedding_dim), nn.ReLU()
+        )
+        # Four existing move features plus two explicit Elo features.
+        self.deep_branch = self._mlp(
+            board_hidden_dim + embedding_dim + 6,
+            deep_hidden_dim, deep_layers, dropout,
+        )
+        self.head = nn.Sequential(
+            self._mlp(deep_hidden_dim + 1, linear_hidden_dim, head_layers, dropout),
+            nn.Linear(linear_hidden_dim, 1),
+        )
+        self.architecture_config = {
+            "embedding_dim": embedding_dim,
+            "board_hidden_dim": board_hidden_dim,
+            "deep_hidden_dim": deep_hidden_dim,
+            "deep_layers": deep_layers,
+            "linear_hidden_dim": linear_hidden_dim,
+            "head_layers": head_layers,
+            "dropout": dropout,
+            "pooling_method": self.pooling_method,
+        }
+
+    @staticmethod
+    def _mlp(input_dim, hidden_dim, layers, dropout):
+        modules = []
+        for _ in range(layers):
+            modules.extend((nn.Linear(input_dim, hidden_dim), nn.ReLU()))
+            if dropout is not None:
+                modules.append(nn.Dropout(dropout))
+            input_dim = hidden_dim
+        return nn.Sequential(*modules)
+
+    def forward(
+        self, tokens: Tensor, self_elos: Tensor, oppo_elos: Tensor,
+        player_indices: Tensor, plys: Tensor, time_controls: Tensor,
+        clock_seconds: Tensor,
+    ) -> Tensor:
+        board = self.pool_features(self.backbone(tokens, self_elos, oppo_elos))
+        unknown = (player_indices == 0).unsqueeze(-1)
+        deep_player = self.player_embedding(player_indices).masked_fill(unknown, 0.0)
+        factor_player = self.factor_embedding(player_indices).masked_fill(unknown, 0.0)
+        # Fixed scaling avoids fitting preprocessing on validation/test.
+        elo_features = torch.stack(
+            ((self_elos.float() - 1500) / 400,
+             (oppo_elos.float() - 1500) / 400), dim=-1,
+        )
+        metadata = self.move_features(plys, time_controls, clock_seconds)
+        deep = self.deep_branch(torch.cat(
+            (self.board_projection(board), deep_player, metadata, elo_features), dim=-1
+        ))
+        factor = (self.factor_projection(board) * factor_player).sum(dim=-1, keepdim=True)
+        return self.head(torch.cat((deep, factor), dim=-1)).squeeze(-1)
+
+    def trainable_parameters(self):
+        return (
+            list(super().trainable_parameters())
+            + list(self.factor_embedding.parameters())
+            + list(self.board_projection.parameters())
+            + list(self.factor_projection.parameters())
+            + list(self.deep_branch.parameters())
+        )
